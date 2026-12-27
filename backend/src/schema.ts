@@ -1,0 +1,246 @@
+import { createSchema } from 'graphql-yoga';
+import { GraphQLError } from 'graphql';
+import { ReleaseRepository, ReleaseRow, getPerfMode } from './db.js';
+import { TtlCache } from './cache.js';
+import { RELEASE_STEPS, computeReleaseStatus, sanitizeCompletedSteps } from './steps.js';
+
+export interface GraphQLContext {
+  repo: ReleaseRepository;
+  cache: TtlCache;
+}
+
+const typeDefs = /* GraphQL */ `
+  enum ReleaseStatus {
+    planned
+    ongoing
+    done
+  }
+
+  type StepDefinition {
+    id: ID!
+    order: Int!
+    label: String!
+  }
+
+  type Release {
+    id: ID!
+    name: String!
+    date: String!
+    status: ReleaseStatus!
+    additionalInfo: String
+    completedSteps: [ID!]!
+    createdAt: String!
+    updatedAt: String!
+  }
+
+  input CreateReleaseInput {
+    name: String!
+    date: String!
+    additionalInfo: String
+    completedSteps: [ID!]
+  }
+
+  input UpdateReleaseInput {
+    name: String
+    date: String
+    additionalInfo: String
+    completedSteps: [ID!]
+  }
+
+  type Query {
+    steps: [StepDefinition!]!
+    releases: [Release!]!
+    release(id: ID!): Release
+  }
+
+  type Mutation {
+    createRelease(input: CreateReleaseInput!): Release!
+    updateRelease(id: ID!, input: UpdateReleaseInput!): Release!
+    toggleReleaseStep(id: ID!, stepId: ID!, completed: Boolean!): Release!
+    deleteRelease(id: ID!): Boolean!
+  }
+`;
+
+function mapRelease(row: ReleaseRow) {
+  const completedSteps = sanitizeCompletedSteps(row.completed_steps ?? []);
+  return {
+    id: row.id,
+    name: row.name,
+    date: row.release_date instanceof Date ? row.release_date.toISOString() : new Date(row.release_date).toISOString(),
+    status: computeReleaseStatus(completedSteps),
+    additionalInfo: row.additional_info ?? '',
+    completedSteps,
+    createdAt: row.created_at instanceof Date ? row.created_at.toISOString() : new Date(row.created_at).toISOString(),
+    updatedAt: row.updated_at instanceof Date ? row.updated_at.toISOString() : new Date(row.updated_at).toISOString(),
+  };
+}
+
+function parseDateOrThrow(raw: string): Date {
+  const parsed = new Date(raw);
+  if (Number.isNaN(parsed.getTime())) {
+    throw new GraphQLError('Invalid release date format; expected ISO 8601 datetime string.', {
+      extensions: { code: 'BAD_USER_INPUT' },
+    });
+  }
+  return parsed;
+}
+
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function assertValidUuid(id: string): void {
+  if (!UUID_REGEX.test(id)) {
+    throw new GraphQLError('Invalid release ID format.', {
+      extensions: { code: 'BAD_USER_INPUT' },
+    });
+  }
+}
+
+export function buildSchema() {
+  return createSchema<GraphQLContext>({
+    typeDefs,
+    resolvers: {
+      Query: {
+        steps: () => RELEASE_STEPS,
+        releases: async (_parent, _args, ctx) => {
+          const optimized = getPerfMode() === 'optimized';
+          if (optimized) {
+            const cached = ctx.cache.get<ReturnType<typeof mapRelease>[]>('releases:all');
+            if (cached) return cached;
+          }
+
+          const rows = await ctx.repo.listReleases();
+          const mapped = rows.map(mapRelease);
+
+          if (optimized) {
+            ctx.cache.set('releases:all', mapped);
+          }
+          return mapped;
+        },
+        release: async (_parent, { id }, ctx) => {
+          assertValidUuid(id);
+          const optimized = getPerfMode() === 'optimized';
+          if (optimized) {
+            const cached = ctx.cache.get<ReturnType<typeof mapRelease>>(`release:${id}`);
+            if (cached) return cached;
+          }
+
+          const row = await ctx.repo.getReleaseById(id);
+          if (!row) return null;
+          const mapped = mapRelease(row);
+
+          if (optimized) {
+            ctx.cache.set(`release:${id}`, mapped);
+          }
+          return mapped;
+        },
+      },
+      Mutation: {
+        createRelease: async (_parent, { input }, ctx) => {
+          const name = input.name.trim();
+          if (!name) {
+            throw new GraphQLError('Release name is required.', {
+              extensions: { code: 'BAD_USER_INPUT' },
+            });
+          }
+          const releaseDate = parseDateOrThrow(input.date);
+          const completedSteps = sanitizeCompletedSteps(input.completedSteps ?? []);
+
+          const row = await ctx.repo.createRelease({
+            name,
+            releaseDate,
+            additionalInfo: input.additionalInfo ?? null,
+            completedSteps,
+          });
+
+          ctx.cache.invalidate('releases:all');
+          return mapRelease(row);
+        },
+        updateRelease: async (_parent, { id, input }, ctx) => {
+          assertValidUuid(id);
+          const updatePayload: {
+            name?: string;
+            releaseDate?: Date;
+            additionalInfo?: string | null;
+            completedSteps?: string[];
+          } = {};
+
+          if (input.name !== undefined && input.name !== null) {
+            const trimmed = input.name.trim();
+            if (!trimmed) {
+              throw new GraphQLError('Release name cannot be empty.', {
+                extensions: { code: 'BAD_USER_INPUT' },
+              });
+            }
+            updatePayload.name = trimmed;
+          }
+
+          if (input.date !== undefined && input.date !== null) {
+            updatePayload.releaseDate = parseDateOrThrow(input.date);
+          }
+
+          if (input.additionalInfo !== undefined) {
+            updatePayload.additionalInfo = input.additionalInfo;
+          }
+
+          if (input.completedSteps !== undefined && input.completedSteps !== null) {
+            updatePayload.completedSteps = sanitizeCompletedSteps(input.completedSteps);
+          }
+
+          const row = await ctx.repo.updateRelease(id, updatePayload);
+          if (!row) {
+            throw new GraphQLError('Release not found.', {
+              extensions: { code: 'NOT_FOUND' },
+            });
+          }
+
+          ctx.cache.invalidate('releases:all');
+          ctx.cache.invalidate(`release:${id}`);
+          return mapRelease(row);
+        },
+        toggleReleaseStep: async (_parent, { id, stepId, completed }, ctx) => {
+          assertValidUuid(id);
+          const validIds = new Set(RELEASE_STEPS.map((s) => s.id));
+          if (!validIds.has(stepId)) {
+            throw new GraphQLError(`Unknown step ID: ${stepId}`, {
+              extensions: { code: 'BAD_USER_INPUT' },
+            });
+          }
+
+          const existing = await ctx.repo.getReleaseById(id);
+          if (!existing) {
+            throw new GraphQLError('Release not found.', {
+              extensions: { code: 'NOT_FOUND' },
+            });
+          }
+
+          const stepSet = new Set(sanitizeCompletedSteps(existing.completed_steps ?? []));
+          if (completed) {
+            stepSet.add(stepId);
+          } else {
+            stepSet.delete(stepId);
+          }
+
+          const row = await ctx.repo.updateRelease(id, {
+            completedSteps: Array.from(stepSet),
+          });
+          if (!row) {
+            throw new GraphQLError('Release not found.', {
+              extensions: { code: 'NOT_FOUND' },
+            });
+          }
+
+          ctx.cache.invalidate('releases:all');
+          ctx.cache.invalidate(`release:${id}`);
+          return mapRelease(row);
+        },
+        deleteRelease: async (_parent, { id }, ctx) => {
+          assertValidUuid(id);
+          const deleted = await ctx.repo.deleteRelease(id);
+          ctx.cache.invalidate('releases:all');
+          ctx.cache.invalidate(`release:${id}`);
+          return deleted;
+        },
+      },
+    },
+  });
+}
