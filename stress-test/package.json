@@ -4,7 +4,8 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "stress": "node run.mjs"
+    "stress": "node run.mjs",
+    "test": "node --test accounting.test.mjs"
   },
   "dependencies": {
     "autocannon": "^8.0.0"

@@ -5,8 +5,13 @@ interface CacheEntry<T> {
 
 export class TtlCache {
   private readonly store = new Map<string, CacheEntry<unknown>>();
+  private version = 0;
 
   constructor(private readonly defaultTtlMs = 5000) {}
+
+  getVersion(): number {
+    return this.version;
+  }
 
   get<T>(key: string): T | undefined {
     const entry = this.store.get(key);
@@ -25,11 +30,26 @@ export class TtlCache {
     });
   }
 
+  setIfVersion<T>(
+    key: string,
+    value: T,
+    expectedVersion: number,
+    ttlMs = this.defaultTtlMs,
+  ): boolean {
+    if (this.version !== expectedVersion) {
+      return false;
+    }
+    this.set(key, value, ttlMs);
+    return true;
+  }
+
   invalidate(key: string): void {
+    this.version += 1;
     this.store.delete(key);
   }
 
   clear(): void {
+    this.version += 1;
     this.store.clear();
   }
 }

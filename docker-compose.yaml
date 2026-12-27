@@ -27,6 +27,8 @@ services:
       PORT: 4000
       DATABASE_URL: postgresql://postgres:postgres@postgres:5432/releasecheck
       PERF_MODE: ${PERF_MODE:-optimized}
+      API_WRITE_KEY: ${API_WRITE_KEY:-dev-releasecheck-key}
+      RATE_LIMIT_MAX: ${RATE_LIMIT_MAX:-120}
       CORS_ORIGIN: http://localhost:5173
     depends_on:
       postgres:

@@ -16,6 +16,13 @@ export interface ReleaseRow {
   updated_at: Date;
 }
 
+export interface UpdateReleasePayload {
+  name?: string;
+  releaseDate?: Date;
+  additionalInfo?: string | null;
+  completedSteps?: string[];
+}
+
 export interface ReleaseRepository {
   listReleases(): Promise<ReleaseRow[]>;
   getReleaseById(id: string): Promise<ReleaseRow | null>;
@@ -25,20 +32,16 @@ export interface ReleaseRepository {
     additionalInfo?: string | null;
     completedSteps?: string[];
   }): Promise<ReleaseRow>;
-  updateRelease(
-    id: string,
-    input: {
-      name?: string;
-      releaseDate?: Date;
-      additionalInfo?: string | null;
-      completedSteps?: string[];
-    },
-  ): Promise<ReleaseRow | null>;
+  updateRelease(id: string, input: UpdateReleasePayload): Promise<ReleaseRow | null>;
+  toggleReleaseStep(id: string, stepId: string, completed: boolean): Promise<ReleaseRow | null>;
   deleteRelease(id: string): Promise<boolean>;
 }
 
 export function createPool(connectionString?: string): Pool {
-  const url = connectionString || process.env.DATABASE_URL || 'postgresql://postgres:postgres@localhost:5432/releasecheck';
+  const url =
+    connectionString ||
+    process.env.DATABASE_URL ||
+    'postgresql://postgres:postgres@localhost:5432/releasecheck';
   const mode = getPerfMode();
   const needsSsl =
     process.env.PGSSL === 'true' ||
@@ -79,16 +82,18 @@ export async function initDatabase(pool: Pool): Promise<void> {
     );
   `);
 
-  if (getPerfMode() === 'optimized') {
+  // Never drop indexes on startup; baseline vs optimized benchmarks use isolated databases.
+  if (getPerfMode() === 'optimized' || process.env.CREATE_PERF_INDEX === 'true') {
     await pool.query(`
       CREATE INDEX IF NOT EXISTS idx_releases_release_date
       ON releases (release_date DESC, created_at DESC);
     `);
   }
 
-  // Seed initial sample releases if table is empty (only when SEED_SAMPLE_DATA !== 'false')
   if (process.env.SEED_SAMPLE_DATA !== 'false') {
-    const { rows } = await pool.query<{ count: string }>('SELECT COUNT(*)::text AS count FROM releases');
+    const { rows } = await pool.query<{ count: string }>(
+      'SELECT COUNT(*)::text AS count FROM releases',
+    );
     if (parseInt(rows[0]?.count ?? '0', 10) === 0) {
       await pool.query(`
         INSERT INTO releases (name, release_date, additional_info, completed_steps)
@@ -143,35 +148,63 @@ export class PostgresReleaseRepository implements ReleaseRepository {
     return rows[0];
   }
 
-  async updateRelease(
-    id: string,
-    input: {
-      name?: string;
-      releaseDate?: Date;
-      additionalInfo?: string | null;
-      completedSteps?: string[];
-    },
-  ): Promise<ReleaseRow | null> {
-    const existing = await this.getReleaseById(id);
-    if (!existing) {
-      return null;
+  async updateRelease(id: string, input: UpdateReleasePayload): Promise<ReleaseRow | null> {
+    const sets: string[] = [];
+    const values: unknown[] = [id];
+    let paramIndex = 2;
+
+    if (input.name !== undefined) {
+      sets.push(`name = $${paramIndex++}`);
+      values.push(input.name);
+    }
+    if (input.releaseDate !== undefined) {
+      sets.push(`release_date = $${paramIndex++}`);
+      values.push(input.releaseDate);
+    }
+    if (Object.prototype.hasOwnProperty.call(input, 'additionalInfo') && input.additionalInfo !== undefined) {
+      sets.push(`additional_info = $${paramIndex++}`);
+      values.push(input.additionalInfo);
+    }
+    if (input.completedSteps !== undefined) {
+      sets.push(`completed_steps = $${paramIndex++}`);
+      values.push(input.completedSteps);
     }
 
-    const nextName = input.name !== undefined ? input.name : existing.name;
-    const nextDate = input.releaseDate !== undefined ? input.releaseDate : existing.release_date;
-    const nextInfo = input.additionalInfo !== undefined ? input.additionalInfo : existing.additional_info;
-    const nextSteps = input.completedSteps !== undefined ? input.completedSteps : existing.completed_steps;
+    if (sets.length === 0) {
+      return this.getReleaseById(id);
+    }
+
+    sets.push('updated_at = NOW()');
 
     const { rows } = await this.pool.query<ReleaseRow>(
       `UPDATE releases
-       SET name = $2,
-           release_date = $3,
-           additional_info = $4,
-           completed_steps = $5,
+       SET ${sets.join(', ')}
+       WHERE id = $1
+       RETURNING id, name, release_date, additional_info, completed_steps, created_at, updated_at`,
+      values,
+    );
+    return rows[0] ?? null;
+  }
+
+  async toggleReleaseStep(
+    id: string,
+    stepId: string,
+    completed: boolean,
+  ): Promise<ReleaseRow | null> {
+    const { rows } = await this.pool.query<ReleaseRow>(
+      `UPDATE releases
+       SET completed_steps = CASE
+             WHEN $3::boolean THEN
+               CASE
+                 WHEN $2::text = ANY(completed_steps) THEN completed_steps
+                 ELSE array_append(completed_steps, $2::text)
+               END
+             ELSE array_remove(completed_steps, $2::text)
+           END,
            updated_at = NOW()
        WHERE id = $1
        RETURNING id, name, release_date, additional_info, completed_steps, created_at, updated_at`,
-      [id, nextName, nextDate, nextInfo, nextSteps],
+      [id, stepId, completed],
     );
     return rows[0] ?? null;
   }

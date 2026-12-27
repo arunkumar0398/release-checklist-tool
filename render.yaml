@@ -11,6 +11,10 @@ services:
         value: 4000
       - key: PERF_MODE
         value: optimized
+      - key: API_WRITE_KEY
+        sync: false
+      - key: RATE_LIMIT_MAX
+        value: 120
       - key: DATABASE_URL
         sync: false
       - key: CORS_ORIGIN

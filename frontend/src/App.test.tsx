@@ -75,4 +75,45 @@ describe('ReleaseCheck App', () => {
 
     expect(await screen.findByText('Version 2.0.0')).toBeInTheDocument();
   });
+
+  it('prompts for passphrase on 401, limits to one retry per entry, and supports cancel', async () => {
+    vi.spyOn(graphql, 'fetchInitialData').mockResolvedValue({
+      steps: MOCK_STEPS,
+      releases: [
+        {
+          id: '11111111-1111-1111-1111-111111111111',
+          name: 'Version 1.0.1',
+          date: '2026-10-20T10:00:00.000Z',
+          status: 'done',
+          additionalInfo: '',
+          completedSteps: MOCK_STEPS.map((s) => s.id),
+          createdAt: '2026-10-20T10:00:00.000Z',
+          updatedAt: '2026-10-20T10:00:00.000Z',
+        },
+      ],
+    });
+
+    const deleteSpy = vi
+      .spyOn(graphql, 'deleteRelease')
+      .mockRejectedValueOnce(new graphql.UnauthorizedError())
+      .mockRejectedValueOnce(new graphql.UnauthorizedError());
+
+    render(<App />);
+    expect(await screen.findByText('Version 1.0.1')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Delete Version 1.0.1' }));
+
+    expect(await screen.findByRole('dialog', { name: 'Write passphrase' })).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText('Passphrase'), {
+      target: { value: 'wrong-key' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Unlock & Retry/i }));
+
+    expect(await screen.findByText('Invalid passphrase. Please try again.')).toBeInTheDocument();
+    expect(deleteSpy).toHaveBeenCalledTimes(2); // initial + single retry
+
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(screen.queryByRole('dialog', { name: 'Write passphrase' })).not.toBeInTheDocument();
+  });
 });

@@ -1,12 +1,13 @@
-import { createSchema } from 'graphql-yoga';
-import { GraphQLError } from 'graphql';
-import { ReleaseRepository, ReleaseRow, getPerfMode } from './db.js';
+import { createSchema, createGraphQLError } from 'graphql-yoga';
+import { timingSafeEqual } from 'node:crypto';
+import { ReleaseRepository, ReleaseRow, UpdateReleasePayload, getPerfMode } from './db.js';
 import { TtlCache } from './cache.js';
 import { RELEASE_STEPS, computeReleaseStatus, sanitizeCompletedSteps } from './steps.js';
 
 export interface GraphQLContext {
   repo: ReleaseRepository;
   cache: TtlCache;
+  writeKeyProvided?: string;
 }
 
 const typeDefs = /* GraphQL */ `
@@ -66,19 +67,28 @@ function mapRelease(row: ReleaseRow) {
   return {
     id: row.id,
     name: row.name,
-    date: row.release_date instanceof Date ? row.release_date.toISOString() : new Date(row.release_date).toISOString(),
+    date:
+      row.release_date instanceof Date
+        ? row.release_date.toISOString()
+        : new Date(row.release_date).toISOString(),
     status: computeReleaseStatus(completedSteps),
     additionalInfo: row.additional_info ?? '',
     completedSteps,
-    createdAt: row.created_at instanceof Date ? row.created_at.toISOString() : new Date(row.created_at).toISOString(),
-    updatedAt: row.updated_at instanceof Date ? row.updated_at.toISOString() : new Date(row.updated_at).toISOString(),
+    createdAt:
+      row.created_at instanceof Date
+        ? row.created_at.toISOString()
+        : new Date(row.created_at).toISOString(),
+    updatedAt:
+      row.updated_at instanceof Date
+        ? row.updated_at.toISOString()
+        : new Date(row.updated_at).toISOString(),
   };
 }
 
 function parseDateOrThrow(raw: string): Date {
   const parsed = new Date(raw);
   if (Number.isNaN(parsed.getTime())) {
-    throw new GraphQLError('Invalid release date format; expected ISO 8601 datetime string.', {
+    throw createGraphQLError('Invalid release date format; expected ISO 8601 datetime string.', {
       extensions: { code: 'BAD_USER_INPUT' },
     });
   }
@@ -89,8 +99,37 @@ const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12
 
 function assertValidUuid(id: string): void {
   if (!UUID_REGEX.test(id)) {
-    throw new GraphQLError('Invalid release ID format.', {
+    throw createGraphQLError('Invalid release ID format.', {
       extensions: { code: 'BAD_USER_INPUT' },
+    });
+  }
+}
+
+function safeEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a);
+  const bufB = Buffer.from(b);
+  if (bufA.length !== bufB.length) return false;
+  return timingSafeEqual(bufA, bufB);
+}
+
+function assertWriteAuthorized(ctx: GraphQLContext): void {
+  const expectedKey = process.env.API_WRITE_KEY?.trim();
+  const requireWriteKey =
+    process.env.NODE_ENV === 'production' || process.env.REQUIRE_WRITE_KEY === 'true';
+
+  if (!expectedKey) {
+    if (requireWriteKey) {
+      throw createGraphQLError('Write protection is misconfigured on the server.', {
+        extensions: { code: 'INTERNAL_SERVER_ERROR', http: { status: 500 } },
+      });
+    }
+    return;
+  }
+
+  const provided = ctx.writeKeyProvided?.trim();
+  if (!provided || !safeEqual(provided, expectedKey)) {
+    throw createGraphQLError('Unauthorized: valid write passphrase required.', {
+      extensions: { code: 'UNAUTHORIZED', http: { status: 401 } },
     });
   }
 }
@@ -103,6 +142,7 @@ export function buildSchema() {
         steps: () => RELEASE_STEPS,
         releases: async (_parent, _args, ctx) => {
           const optimized = getPerfMode() === 'optimized';
+          const version = ctx.cache.getVersion();
           if (optimized) {
             const cached = ctx.cache.get<ReturnType<typeof mapRelease>[]>('releases:all');
             if (cached) return cached;
@@ -112,13 +152,14 @@ export function buildSchema() {
           const mapped = rows.map(mapRelease);
 
           if (optimized) {
-            ctx.cache.set('releases:all', mapped);
+            ctx.cache.setIfVersion('releases:all', mapped, version);
           }
           return mapped;
         },
         release: async (_parent, { id }, ctx) => {
           assertValidUuid(id);
           const optimized = getPerfMode() === 'optimized';
+          const version = ctx.cache.getVersion();
           if (optimized) {
             const cached = ctx.cache.get<ReturnType<typeof mapRelease>>(`release:${id}`);
             if (cached) return cached;
@@ -129,16 +170,17 @@ export function buildSchema() {
           const mapped = mapRelease(row);
 
           if (optimized) {
-            ctx.cache.set(`release:${id}`, mapped);
+            ctx.cache.setIfVersion(`release:${id}`, mapped, version);
           }
           return mapped;
         },
       },
       Mutation: {
         createRelease: async (_parent, { input }, ctx) => {
+          assertWriteAuthorized(ctx);
           const name = input.name.trim();
           if (!name) {
-            throw new GraphQLError('Release name is required.', {
+            throw createGraphQLError('Release name is required.', {
               extensions: { code: 'BAD_USER_INPUT' },
             });
           }
@@ -156,18 +198,14 @@ export function buildSchema() {
           return mapRelease(row);
         },
         updateRelease: async (_parent, { id, input }, ctx) => {
+          assertWriteAuthorized(ctx);
           assertValidUuid(id);
-          const updatePayload: {
-            name?: string;
-            releaseDate?: Date;
-            additionalInfo?: string | null;
-            completedSteps?: string[];
-          } = {};
+          const updatePayload: UpdateReleasePayload = {};
 
           if (input.name !== undefined && input.name !== null) {
             const trimmed = input.name.trim();
             if (!trimmed) {
-              throw new GraphQLError('Release name cannot be empty.', {
+              throw createGraphQLError('Release name cannot be empty.', {
                 extensions: { code: 'BAD_USER_INPUT' },
               });
             }
@@ -178,7 +216,7 @@ export function buildSchema() {
             updatePayload.releaseDate = parseDateOrThrow(input.date);
           }
 
-          if (input.additionalInfo !== undefined) {
+          if (Object.prototype.hasOwnProperty.call(input, 'additionalInfo')) {
             updatePayload.additionalInfo = input.additionalInfo;
           }
 
@@ -188,7 +226,7 @@ export function buildSchema() {
 
           const row = await ctx.repo.updateRelease(id, updatePayload);
           if (!row) {
-            throw new GraphQLError('Release not found.', {
+            throw createGraphQLError('Release not found.', {
               extensions: { code: 'NOT_FOUND' },
             });
           }
@@ -198,33 +236,18 @@ export function buildSchema() {
           return mapRelease(row);
         },
         toggleReleaseStep: async (_parent, { id, stepId, completed }, ctx) => {
+          assertWriteAuthorized(ctx);
           assertValidUuid(id);
           const validIds = new Set(RELEASE_STEPS.map((s) => s.id));
           if (!validIds.has(stepId)) {
-            throw new GraphQLError(`Unknown step ID: ${stepId}`, {
+            throw createGraphQLError(`Unknown step ID: ${stepId}`, {
               extensions: { code: 'BAD_USER_INPUT' },
             });
           }
 
-          const existing = await ctx.repo.getReleaseById(id);
-          if (!existing) {
-            throw new GraphQLError('Release not found.', {
-              extensions: { code: 'NOT_FOUND' },
-            });
-          }
-
-          const stepSet = new Set(sanitizeCompletedSteps(existing.completed_steps ?? []));
-          if (completed) {
-            stepSet.add(stepId);
-          } else {
-            stepSet.delete(stepId);
-          }
-
-          const row = await ctx.repo.updateRelease(id, {
-            completedSteps: Array.from(stepSet),
-          });
+          const row = await ctx.repo.toggleReleaseStep(id, stepId, completed);
           if (!row) {
-            throw new GraphQLError('Release not found.', {
+            throw createGraphQLError('Release not found.', {
               extensions: { code: 'NOT_FOUND' },
             });
           }
@@ -234,6 +257,7 @@ export function buildSchema() {
           return mapRelease(row);
         },
         deleteRelease: async (_parent, { id }, ctx) => {
+          assertWriteAuthorized(ctx);
           assertValidUuid(id);
           const deleted = await ctx.repo.deleteRelease(id);
           ctx.cache.invalidate('releases:all');

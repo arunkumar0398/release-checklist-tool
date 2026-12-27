@@ -4,7 +4,20 @@ import { createApp } from './app.js';
 
 const PORT = parseInt(process.env.PORT || '4000', 10);
 
+function assertProductionConfig() {
+  const requireWriteKey =
+    process.env.NODE_ENV === 'production' || process.env.REQUIRE_WRITE_KEY === 'true';
+
+  if (requireWriteKey && !process.env.API_WRITE_KEY?.trim()) {
+    throw new Error(
+      'Fatal: API_WRITE_KEY must be set when NODE_ENV=production or REQUIRE_WRITE_KEY=true (fail-closed write protection).',
+    );
+  }
+}
+
 async function main() {
+  assertProductionConfig();
+
   const pool = createPool();
   await initDatabase(pool);
 

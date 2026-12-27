@@ -1,11 +1,21 @@
 import { FormEvent, useEffect, useState } from 'react';
-import { createRelease, deleteRelease, fetchInitialData, updateRelease } from './graphql';
+import {
+  UnauthorizedError,
+  createRelease,
+  deleteRelease,
+  fetchInitialData,
+  updateRelease,
+} from './graphql';
 import { Release, StepDefinition, computeStatus, formatStatusLabel } from './types';
 
 type ViewMode =
   | { type: 'list' }
   | { type: 'create' }
   | { type: 'detail'; releaseId: string };
+
+type PendingMutation =
+  | { kind: 'save'; view: ViewMode; name: string; dateInput: string; additionalInfo: string; completedSteps: string[] }
+  | { kind: 'delete'; id: string };
 
 function formatDisplayDate(iso: string): string {
   const date = new Date(iso);
@@ -31,6 +41,13 @@ export function App() {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  // In-memory write passphrase (cleared on page refresh)
+  const [writeKey, setWriteKey] = useState<string>('');
+  const [passphraseModalOpen, setPassphraseModalOpen] = useState(false);
+  const [passphraseInput, setPassphraseInput] = useState('');
+  const [passphraseError, setPassphraseError] = useState<string | null>(null);
+  const [pendingMutation, setPendingMutation] = useState<PendingMutation | null>(null);
 
   // Form state for create / detail views
   const [name, setName] = useState('');
@@ -80,6 +97,91 @@ export function App() {
     );
   }
 
+  async function executeSave(
+    mutation: Extract<PendingMutation, { kind: 'save' }>,
+    keyToUse: string,
+    allowPromptOnUnauth: boolean,
+  ) {
+    setSaving(true);
+    setError(null);
+    try {
+      const isoDate = new Date(mutation.dateInput).toISOString();
+      if (mutation.view.type === 'create') {
+        const created = await createRelease(
+          {
+            name: mutation.name.trim(),
+            date: isoDate,
+            additionalInfo: mutation.additionalInfo,
+            completedSteps: mutation.completedSteps,
+          },
+          keyToUse || undefined,
+        );
+        setReleases((prev) => [created, ...prev]);
+        setView({ type: 'list' });
+      } else if (mutation.view.type === 'detail') {
+        const updated = await updateRelease(
+          mutation.view.releaseId,
+          {
+            name: mutation.name.trim(),
+            date: isoDate,
+            additionalInfo: mutation.additionalInfo,
+            completedSteps: mutation.completedSteps,
+          },
+          keyToUse || undefined,
+        );
+        setReleases((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
+        setView({ type: 'list' });
+      }
+      setPassphraseModalOpen(false);
+      setPendingMutation(null);
+    } catch (err) {
+      if (err instanceof UnauthorizedError) {
+        setWriteKey('');
+        setPendingMutation(mutation);
+        setPassphraseError(
+          allowPromptOnUnauth
+            ? 'Write passphrase required to save changes.'
+            : 'Invalid passphrase. Please try again.',
+        );
+        setPassphraseModalOpen(true);
+      } else {
+        setError(err instanceof Error ? err.message : 'Failed to save release');
+      }
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function executeDelete(
+    mutation: Extract<PendingMutation, { kind: 'delete' }>,
+    keyToUse: string,
+    allowPromptOnUnauth: boolean,
+  ) {
+    setError(null);
+    try {
+      await deleteRelease(mutation.id, keyToUse || undefined);
+      setReleases((prev) => prev.filter((r) => r.id !== mutation.id));
+      if (view.type === 'detail' && view.releaseId === mutation.id) {
+        setView({ type: 'list' });
+      }
+      setPassphraseModalOpen(false);
+      setPendingMutation(null);
+    } catch (err) {
+      if (err instanceof UnauthorizedError) {
+        setWriteKey('');
+        setPendingMutation(mutation);
+        setPassphraseError(
+          allowPromptOnUnauth
+            ? 'Write passphrase required to delete releases.'
+            : 'Invalid passphrase. Please try again.',
+        );
+        setPassphraseModalOpen(true);
+      } else {
+        setError(err instanceof Error ? err.message : 'Failed to delete release');
+      }
+    }
+  }
+
   async function handleSave(e: FormEvent) {
     e.preventDefault();
     if (!name.trim()) {
@@ -91,48 +193,47 @@ export function App() {
       return;
     }
 
-    setSaving(true);
-    setError(null);
-
-    try {
-      const isoDate = new Date(dateInput).toISOString();
-      if (view.type === 'create') {
-        const created = await createRelease({
-          name: name.trim(),
-          date: isoDate,
-          additionalInfo,
-          completedSteps,
-        });
-        setReleases((prev) => [created, ...prev]);
-        setView({ type: 'list' });
-      } else if (view.type === 'detail') {
-        const updated = await updateRelease(view.releaseId, {
-          name: name.trim(),
-          date: isoDate,
-          additionalInfo,
-          completedSteps,
-        });
-        setReleases((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
-        setView({ type: 'list' });
-      }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to save release');
-    } finally {
-      setSaving(false);
-    }
+    await executeSave(
+      { kind: 'save', view, name, dateInput, additionalInfo, completedSteps },
+      writeKey,
+      true,
+    );
   }
 
   async function handleDelete(id: string) {
-    setError(null);
-    try {
-      await deleteRelease(id);
-      setReleases((prev) => prev.filter((r) => r.id !== id));
-      if (view.type === 'detail' && view.releaseId === id) {
-        setView({ type: 'list' });
-      }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to delete release');
+    await executeDelete({ kind: 'delete', id }, writeKey, true);
+  }
+
+  async function handlePassphraseSubmit(e: FormEvent) {
+    e.preventDefault();
+    const entered = passphraseInput.trim();
+    if (!entered) {
+      setPassphraseError('Please enter a passphrase.');
+      return;
     }
+
+    setWriteKey(entered);
+    setPassphraseInput('');
+    setPassphraseError(null);
+
+    if (!pendingMutation) {
+      setPassphraseModalOpen(false);
+      return;
+    }
+
+    // Single retry per entered passphrase (allowPromptOnUnauth = false)
+    if (pendingMutation.kind === 'save') {
+      await executeSave(pendingMutation, entered, false);
+    } else {
+      await executeDelete(pendingMutation, entered, false);
+    }
+  }
+
+  function handlePassphraseCancel() {
+    setPassphraseModalOpen(false);
+    setPassphraseInput('');
+    setPassphraseError(null);
+    setPendingMutation(null);
   }
 
   const liveStatus = computeStatus(completedSteps, steps.length);
@@ -308,6 +409,48 @@ export function App() {
             </div>
           </form>
         </section>
+      )}
+
+      {passphraseModalOpen && (
+        <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Write passphrase">
+          <div className="modal-card">
+            <h2 className="modal-title">Write Passphrase Required</h2>
+            <p className="modal-desc">
+              Enter the workspace write passphrase to save or delete releases. It is kept only in
+              memory for this tab session.
+            </p>
+            {passphraseError && (
+              <div className="alert-error" role="alert">
+                {passphraseError}
+              </div>
+            )}
+            <form onSubmit={(e) => void handlePassphraseSubmit(e)}>
+              <div className="field">
+                <label htmlFor="write-passphrase">Passphrase</label>
+                <input
+                  id="write-passphrase"
+                  type="password"
+                  value={passphraseInput}
+                  onChange={(e) => setPassphraseInput(e.target.value)}
+                  autoFocus
+                  required
+                />
+              </div>
+              <div className="modal-actions">
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  onClick={handlePassphraseCancel}
+                >
+                  Cancel
+                </button>
+                <button type="submit" className="btn btn-primary" disabled={saving}>
+                  Unlock &amp; Retry
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
       )}
     </div>
   );

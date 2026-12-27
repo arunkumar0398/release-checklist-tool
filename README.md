@@ -1,28 +1,33 @@
 # ReleaseCheck — Release Checklist Tool
 
-A modern full-stack **Release Checklist Tool** built with **React + TypeScript (Vite)**, **GraphQL Yoga**, **PostgreSQL**, and **Docker**.
+A full-stack **Release Checklist Tool** built with **React + TypeScript (Vite)**, **GraphQL Yoga**, **PostgreSQL**, and **Docker**.
 
 ---
 
 ## 1. Design Decisions
 
 1. **Single-Repository Full-Stack TypeScript**
-   - `frontend/` contains the React SPA (deployable to **Vercel**).
-   - `backend/` contains the GraphQL Yoga + Express API (deployable to **Render** via `backend/Dockerfile` + `render.yaml`).
-   - `stress-test/` contains an `autocannon` load-testing suite to benchmark concurrent user limits before and after optimization.
+   - `frontend/`: React SPA (deployable to **Vercel**).
+   - `backend/`: GraphQL Yoga + Express API (deployable to **Render** via `backend/Dockerfile` + `render.yaml`).
+   - `stress-test/`: `autocannon` load-testing suite with mutually exclusive HTTP/transport/GraphQL failure accounting.
 2. **8 Fixed Release Steps without a Separate `steps` Table**
-   - The 8 standard release steps (`code_freeze`, `tests_passing`, `build_tagged`, `security_scan`, `staging_deployed`, `qa_verified`, `prod_deployed`, `release_announced`) are defined once in `backend/src/steps.ts` and exposed via `Query.steps`.
-   - Each release stores completed step IDs in a PostgreSQL `TEXT[]` column (`completed_steps`), avoiding extra joins or a redundant `steps` table.
+   - The 8 standard release steps (`code_freeze`, `tests_passing`, `build_tagged`, `security_scan`, `staging_deployed`, `qa_verified`, `prod_deployed`, `release_announced`) are defined in `backend/src/steps.ts` and exposed via `Query.steps`.
+   - Each release stores completed step IDs in a PostgreSQL `TEXT[]` column (`completed_steps`).
 3. **Auto-Computed Status (`planned` | `ongoing` | `done`)**
-   - `status` is never manually edited. It is computed deterministically from `completed_steps`:
-     - `0` steps completed → `planned`
-     - `1–7` steps completed → `ongoing`
-     - `8` steps completed → `done`
-4. **GraphQL API Layer (`graphql-yoga`)**
-   - Clean, strongly typed schema with input validation (`BAD_USER_INPUT`, `NOT_FOUND`), CORS configuration for cross-origin Vercel → Render calls, and a `/health` endpoint for container health checks.
-5. **Performance Baseline vs. Optimized Mode (`PERF_MODE`)**
-   - `PERF_MODE=baseline`: Simulates an unoptimized initial implementation (small DB pool `max: 2`, no read cache, no response compression, no query index).
-   - `PERF_MODE=optimized` (default): Enables tuned `pg` connection pooling (`max: 25`, `keepAlive: true`), an in-memory TTL read cache invalidated on all mutations, PostgreSQL index on `(release_date DESC, created_at DESC)`, HTTP gzip compression, and tuned HTTP keep-alive timeouts.
+   - `0` steps completed → `planned`
+   - `1–7` steps completed → `ongoing`
+   - `8` steps completed → `done`
+4. **Atomic PostgreSQL Updates**
+   - `toggleReleaseStep` uses a single atomic `UPDATE ... SET completed_steps = ...` statement (`array_append` / `array_remove`), preventing lost updates under concurrent requests.
+   - `updateRelease` constructs a single atomic `UPDATE` for only the fields explicitly supplied, preserving untouched columns during concurrent partial updates.
+5. **Single-Workspace Write Protection (No Multi-User Management)**
+   - In production (`NODE_ENV=production` or `REQUIRE_WRITE_KEY=true`), the backend **fails closed** at startup if `API_WRITE_KEY` is missing.
+   - All mutations (`createRelease`, `updateRelease`, `toggleReleaseStep`, `deleteRelease`) require `x-api-key` (or `Authorization: Bearer <key>`) matching `API_WRITE_KEY`.
+   - No secret is bundled in the frontend (`VITE_*`). Instead, the SPA prompts for the workspace passphrase and keeps it **only in React memory** (refreshing the page clears it and requires re-entry), fitting the single-user / no-user-management requirement. Deployments must use **HTTPS** (provided by Vercel and Render).
+   - `express-rate-limit` is enabled on `/graphql` in both `baseline` and `optimized` modes with `app.set('trust proxy', 1)` for Render.
+6. **Cache Versioning & Single-Instance Scope**
+   - `PERF_MODE=optimized` uses an in-memory `TtlCache` with a monotonic `version` counter (`setIfVersion`) so an in-flight read cannot write stale data after a concurrent mutation invalidates or clears the cache.
+   - **Single-instance limitation**: In-memory caching assumes a single backend instance (e.g., Render single instance). Multi-instance deployments would require a shared store such as Redis.
 
 ---
 
@@ -39,7 +44,7 @@ CREATE TABLE IF NOT EXISTS releases (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
--- Added in PERF_MODE=optimized
+-- Created in PERF_MODE=optimized (isolated benchmark DB; never dropped on startup)
 CREATE INDEX IF NOT EXISTS idx_releases_release_date
 ON releases (release_date DESC, created_at DESC);
 ```
@@ -48,15 +53,15 @@ ON releases (release_date DESC, created_at DESC);
 
 ## 3. GraphQL API Endpoints
 
-- **GraphQL Endpoint**: `POST /graphql` (and GraphiQL playground at `GET /graphql`)
+- **GraphQL Endpoint**: `POST /graphql` (GraphiQL at `GET /graphql`)
 - **Health Check**: `GET /health` → `{ "status": "ok", "perfMode": "optimized" }`
 
 ### Operations
-- **Queries**:
-  - `steps: [StepDefinition!]!` — Returns the 8 fixed release checklist steps.
-  - `releases: [Release!]!` — Returns all releases ordered by `release_date DESC`.
-  - `release(id: ID!): Release` — Returns a single release by UUID.
-- **Mutations**:
+- **Queries** (public read):
+  - `steps: [StepDefinition!]!`
+  - `releases: [Release!]!`
+  - `release(id: ID!): Release`
+- **Mutations** (protected by `x-api-key` when `API_WRITE_KEY` is configured):
   - `createRelease(input: CreateReleaseInput!): Release!`
   - `updateRelease(id: ID!, input: UpdateReleaseInput!): Release!`
   - `toggleReleaseStep(id: ID!, stepId: ID!, completed: Boolean!): Release!`
@@ -66,9 +71,9 @@ ON releases (release_date DESC, created_at DESC);
 
 ## 4. Running Locally
 
-### Option A: Docker (PostgreSQL + Backend)
+### Docker (PostgreSQL + Backend)
 ```bash
-docker compose up --build
+API_WRITE_KEY=dev-releasecheck-key docker compose up --build
 ```
 - Backend GraphQL API: `http://localhost:4000/graphql`
 - PostgreSQL: `localhost:5432` (`postgres` / `postgres`, DB `releasecheck`)
@@ -79,70 +84,43 @@ cd frontend
 npm install
 npm run dev
 ```
-Open `http://localhost:5173`.
-
-### Option B: Without Docker (with your own PostgreSQL)
-```bash
-# 1. Backend
-cd backend
-npm install
-DATABASE_URL="postgresql://user:pass@localhost:5432/releasecheck" npm run dev
-
-# 2. Frontend (in another terminal)
-cd frontend
-npm install
-npm run dev
-```
+Open `http://localhost:5173`. When saving or deleting a release, enter `dev-releasecheck-key` in the passphrase prompt.
 
 ---
 
 ## 5. Automated Tests
 
 ```bash
-# Backend unit + GraphQL integration tests
+# Backend unit, auth, rate-limit, and cache-race tests
 cd backend && npm test
 
-# Frontend component tests
+# Backend real PostgreSQL integration & concurrency tests
+cd backend && TEST_DATABASE_URL="postgresql://postgres:postgres@localhost:5432/releasecheck_test" npm test
+
+# Frontend component & passphrase tests
 cd frontend && npm test
+
+# Stress-test accounting tests
+cd stress-test && npm test
 ```
 
 ---
 
 ## 6. Deploying Online (Vercel + Render + Neon/Supabase)
 
-1. **PostgreSQL (Neon or Supabase)**:
-   - Create a free PostgreSQL database on [Neon](https://neon.tech) or [Supabase](https://supabase.com) and copy the `DATABASE_URL` connection string.
-2. **Backend (Render)**:
-   - Create a new **Web Service** on [Render](https://render.com) connected to this GitHub repository (or import `render.yaml`).
-   - Set environment variables:
-     - `DATABASE_URL`: your Neon/Supabase PostgreSQL URL
-     - `CORS_ORIGIN`: your Vercel frontend URL (e.g. `https://your-app.vercel.app`)
-     - `PERF_MODE`: `baseline` (for initial stress test) or `optimized` (after optimization)
-3. **Frontend (Vercel)**:
-   - Import this GitHub repository on [Vercel](https://vercel.com) with Root Directory set to `frontend`.
-   - Set environment variable:
-     - `VITE_GRAPHQL_URL`: `https://<your-render-service>.onrender.com/graphql`
+1. **PostgreSQL (Neon or Supabase)**: Create a PostgreSQL database and copy `DATABASE_URL`.
+2. **Backend (Render)**: Connect this repo (uses `render.yaml`), and set `DATABASE_URL`, `API_WRITE_KEY`, `CORS_ORIGIN` (your HTTPS Vercel URL), and `PERF_MODE=optimized`.
+3. **Frontend (Vercel)**: Import this repo with Root Directory `frontend` and set `VITE_GRAPHQL_URL=https://<your-render-service>.onrender.com/graphql`.
 
 ---
 
-## 7. Stress Testing & Optimization Delta
+## 7. Stress Testing & Isolated Benchmarking
 
-Install stress-test dependencies:
+To avoid benchmark contamination, run `baseline` and `optimized` against **two separate isolated databases** (`releasecheck_baseline` without `idx_releases_release_date`, and `releasecheck_optimized` with `idx_releases_release_date`) with identical seeded data and `RATE_LIMIT_MAX` raised for load testing:
+
 ```bash
 cd stress-test
 npm install
+TARGET_URL="http://localhost:4000/graphql" CONCURRENCY_LEVELS="10,50,100,200" npm run stress
 ```
-
-1. **Benchmark Initial Baseline (`PERF_MODE=baseline`)**:
-   Set `PERF_MODE=baseline` on Render (or locally), then run:
-   ```bash
-   TARGET_URL="https://<your-render-service>.onrender.com/graphql" CONCURRENCY_LEVELS="10,25,50,100,200,400" npm run stress
-   ```
-   Observe the breaking point where `dropped` (timeouts / non-2xx) rises due to DB connection pool exhaustion (`max: 2`) and uncached/unindexed queries.
-
-2. **Benchmark Optimized (`PERF_MODE=optimized`)**:
-   Switch `PERF_MODE=optimized` on Render (enabling `max: 25` pooling, TTL read cache with mutation invalidation, DB index, and gzip compression) and re-run:
-   ```bash
-   TARGET_URL="https://<your-render-service>.onrender.com/graphql" CONCURRENCY_LEVELS="10,25,50,100,200,400" npm run stress
-   ```
-   Compare `req/s`, `p99` latency, and `dropped` requests to show the optimization delta.
+The runner reports mutually exclusive `ok`, `httpNon2xx`, `transportErrors` (which already includes `timeouts`), and `graphqlErrors` (HTTP 200 responses with GraphQL errors or invalid `data.releases`), plus `okReqPerSec` and `p50`/`p90`/`p97_5`/`p99` latencies.

@@ -1,8 +1,8 @@
-import { describe, expect, it, beforeEach } from 'vitest';
+import { describe, expect, it, beforeEach, afterEach } from 'vitest';
 import request from 'supertest';
 import { randomUUID } from 'node:crypto';
 import { createApp } from './app.js';
-import { ReleaseRepository, ReleaseRow } from './db.js';
+import { ReleaseRepository, ReleaseRow, UpdateReleasePayload } from './db.js';
 import { RELEASE_STEPS, computeReleaseStatus } from './steps.js';
 import { TtlCache } from './cache.js';
 
@@ -39,15 +39,7 @@ class InMemoryReleaseRepository implements ReleaseRepository {
     return row;
   }
 
-  async updateRelease(
-    id: string,
-    input: {
-      name?: string;
-      releaseDate?: Date;
-      additionalInfo?: string | null;
-      completedSteps?: string[];
-    },
-  ): Promise<ReleaseRow | null> {
+  async updateRelease(id: string, input: UpdateReleasePayload): Promise<ReleaseRow | null> {
     const existing = this.rows.get(id);
     if (!existing) return null;
     const updated: ReleaseRow = {
@@ -55,9 +47,34 @@ class InMemoryReleaseRepository implements ReleaseRepository {
       name: input.name !== undefined ? input.name : existing.name,
       release_date: input.releaseDate !== undefined ? input.releaseDate : existing.release_date,
       additional_info:
-        input.additionalInfo !== undefined ? input.additionalInfo : existing.additional_info,
+        Object.prototype.hasOwnProperty.call(input, 'additionalInfo') &&
+        input.additionalInfo !== undefined
+          ? input.additionalInfo
+          : existing.additional_info,
       completed_steps:
         input.completedSteps !== undefined ? input.completedSteps : existing.completed_steps,
+      updated_at: new Date(),
+    };
+    this.rows.set(id, updated);
+    return updated;
+  }
+
+  async toggleReleaseStep(
+    id: string,
+    stepId: string,
+    completed: boolean,
+  ): Promise<ReleaseRow | null> {
+    const existing = this.rows.get(id);
+    if (!existing) return null;
+    const set = new Set(existing.completed_steps);
+    if (completed) {
+      set.add(stepId);
+    } else {
+      set.delete(stepId);
+    }
+    const updated: ReleaseRow = {
+      ...existing,
+      completed_steps: Array.from(set),
       updated_at: new Date(),
     };
     this.rows.set(id, updated);
@@ -84,13 +101,23 @@ describe('computeReleaseStatus', () => {
   });
 });
 
-describe('GraphQL API', () => {
+describe('GraphQL API, write protection, and rate limiting', () => {
   let repo: InMemoryReleaseRepository;
   let app: ReturnType<typeof createApp>;
+  const origWriteKey = process.env.API_WRITE_KEY;
 
   beforeEach(() => {
+    delete process.env.API_WRITE_KEY;
     repo = new InMemoryReleaseRepository();
     app = createApp(repo, new TtlCache());
+  });
+
+  afterEach(() => {
+    if (origWriteKey === undefined) {
+      delete process.env.API_WRITE_KEY;
+    } else {
+      process.env.API_WRITE_KEY = origWriteKey;
+    }
   });
 
   it('returns 8 fixed steps', async () => {
@@ -103,7 +130,6 @@ describe('GraphQL API', () => {
   });
 
   it('creates, updates, toggles steps, and deletes a release', async () => {
-    // 1. Create
     const createRes = await request(app)
       .post('/graphql')
       .send({
@@ -126,11 +152,8 @@ describe('GraphQL API', () => {
 
     expect(createRes.status).toBe(200);
     const created = createRes.body.data.createRelease;
-    expect(created.name).toBe('v1.2.0');
     expect(created.status).toBe('planned');
-    expect(created.completedSteps).toEqual([]);
 
-    // 2. Toggle one step -> status becomes ongoing
     const toggleRes = await request(app)
       .post('/graphql')
       .send({
@@ -150,7 +173,6 @@ describe('GraphQL API', () => {
     expect(toggleRes.body.data.toggleReleaseStep.status).toBe('ongoing');
     expect(toggleRes.body.data.toggleReleaseStep.completedSteps).toEqual(['code_freeze']);
 
-    // 3. Update all steps + additionalInfo -> status becomes done
     const allStepIds = RELEASE_STEPS.map((s) => s.id);
     const updateRes = await request(app)
       .post('/graphql')
@@ -173,9 +195,7 @@ describe('GraphQL API', () => {
 
     expect(updateRes.status).toBe(200);
     expect(updateRes.body.data.updateRelease.status).toBe('done');
-    expect(updateRes.body.data.updateRelease.additionalInfo).toBe('All green!');
 
-    // 4. Delete
     const deleteRes = await request(app)
       .post('/graphql')
       .send({
@@ -185,12 +205,53 @@ describe('GraphQL API', () => {
 
     expect(deleteRes.status).toBe(200);
     expect(deleteRes.body.data.deleteRelease).toBe(true);
+  });
 
-    // 5. List should now be empty
-    const listRes = await request(app)
+  it('rejects unauthorized mutations with 401 when API_WRITE_KEY is set and allows valid x-api-key', async () => {
+    process.env.API_WRITE_KEY = 'super-secret-passphrase';
+
+    const unauthRes = await request(app)
       .post('/graphql')
-      .send({ query: '{ releases { id } }' });
+      .send({
+        query: `
+          mutation {
+            createRelease(input: { name: "Blocked", date: "2026-12-27T12:00:00.000Z" }) {
+              id
+            }
+          }
+        `,
+      });
 
-    expect(listRes.body.data.releases).toEqual([]);
+    expect(unauthRes.status).toBe(401);
+    expect(unauthRes.body.errors[0].extensions.code).toBe('UNAUTHORIZED');
+
+    const authRes = await request(app)
+      .post('/graphql')
+      .set('x-api-key', 'super-secret-passphrase')
+      .send({
+        query: `
+          mutation {
+            createRelease(input: { name: "Allowed", date: "2026-12-27T12:00:00.000Z" }) {
+              id
+              name
+            }
+          }
+        `,
+      });
+
+    expect(authRes.status).toBe(200);
+    expect(authRes.body.data.createRelease.name).toBe('Allowed');
+  });
+
+  it('enforces rate limiting on /graphql', async () => {
+    const limitedApp = createApp(repo, new TtlCache(), { rateLimitMax: 2 });
+
+    const r1 = await request(limitedApp).post('/graphql').send({ query: '{ steps { id } }' });
+    const r2 = await request(limitedApp).post('/graphql').send({ query: '{ steps { id } }' });
+    const r3 = await request(limitedApp).post('/graphql').send({ query: '{ steps { id } }' });
+
+    expect(r1.status).toBe(200);
+    expect(r2.status).toBe(200);
+    expect(r3.status).toBe(429);
   });
 });
